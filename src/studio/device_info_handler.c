@@ -88,8 +88,6 @@ static struct zmk_rpc_custom_subsystem_meta device_info_meta = {
 
 ZMK_RPC_CUSTOM_SUBSYSTEM(zmk__device_info, &device_info_meta, device_info_rpc_handle_request);
 
-ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER(zmk__device_info, zmk_device_info_Response);
-
 static bool device_info_rpc_handle_request(const zmk_custom_CallRequest *raw_request,
                                            pb_callback_t *encode_response);
 
@@ -114,8 +112,7 @@ static bool encode_zephyr_devices(pb_ostream_t *stream, const pb_field_t *field,
     return true;
 }
 
-static int handle_get_device_info(const zmk_device_info_GetDeviceInfoRequest *req,
-                                  zmk_device_info_Response *resp) {
+static int handle_get_device_info(zmk_device_info_Response *resp) {
     zmk_device_info_DeviceInfoResponse result = zmk_device_info_DeviceInfoResponse_init_zero;
 
     /* Build info */
@@ -219,39 +216,62 @@ static int handle_get_device_info(const zmk_device_info_GetDeviceInfoRequest *re
     return 0;
 }
 
+enum device_info_encode_result {
+    DEVICE_INFO_ENCODE_SUCCESS,
+    DEVICE_INFO_ENCODE_DECODE_ERROR,
+    DEVICE_INFO_ENCODE_PROCESS_ERROR,
+};
+
+/* The response contains only compile-time information and values that can be
+ * sampled at encode time. Build it on the Studio RPC thread's stack instead
+ * of reserving the full worst-case protobuf union in RAM permanently. The
+ * callback argument is an immutable result tag, so queued responses do not
+ * share mutable state. */
+static bool encode_device_info_response(pb_ostream_t *stream, const pb_field_t *field,
+                                        void *const *arg) {
+    enum device_info_encode_result result = (enum device_info_encode_result)(uintptr_t)*arg;
+    zmk_device_info_Response response = zmk_device_info_Response_init_zero;
+
+    if (result == DEVICE_INFO_ENCODE_SUCCESS) {
+        if (handle_get_device_info(&response) != 0) {
+            result = DEVICE_INFO_ENCODE_PROCESS_ERROR;
+        }
+    }
+
+    if (result != DEVICE_INFO_ENCODE_SUCCESS) {
+        response.which_response_type = zmk_device_info_Response_error_tag;
+        snprintf(response.response_type.error.message,
+                 sizeof(response.response_type.error.message), "%s",
+                 result == DEVICE_INFO_ENCODE_DECODE_ERROR ? "Failed to decode request"
+                                                          : "Failed to process request");
+    }
+
+    return zmk_rpc_custom_subsystem_encode_response_payload(
+        stream, field, zmk_device_info_Response_fields, &response);
+}
+
 static bool device_info_rpc_handle_request(const zmk_custom_CallRequest *raw_request,
                                            pb_callback_t *encode_response) {
-    zmk_device_info_Response *resp =
-        ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER_ALLOCATE(zmk__device_info, encode_response);
-
     zmk_device_info_Request req = zmk_device_info_Request_init_zero;
 
     pb_istream_t req_stream =
         pb_istream_from_buffer(raw_request->payload.bytes, raw_request->payload.size);
     if (!pb_decode(&req_stream, zmk_device_info_Request_fields, &req)) {
         LOG_WRN("Failed to decode device info request: %s", PB_GET_ERROR(&req_stream));
-        zmk_device_info_ErrorResponse err = zmk_device_info_ErrorResponse_init_zero;
-        snprintf(err.message, sizeof(err.message), "Failed to decode request");
-        resp->which_response_type = zmk_device_info_Response_error_tag;
-        resp->response_type.error = err;
+        encode_response->funcs.encode = encode_device_info_response;
+        encode_response->arg = (void *)(uintptr_t)DEVICE_INFO_ENCODE_DECODE_ERROR;
         return true;
     }
 
-    int rc = 0;
     switch (req.which_request_type) {
     case zmk_device_info_Request_get_device_info_tag:
-        rc = handle_get_device_info(&req.request_type.get_device_info, resp);
+        encode_response->funcs.encode = encode_device_info_response;
+        encode_response->arg = (void *)(uintptr_t)DEVICE_INFO_ENCODE_SUCCESS;
         break;
     default:
         LOG_WRN("Unsupported device info request type: %d", req.which_request_type);
-        rc = -1;
-    }
-
-    if (rc != 0) {
-        zmk_device_info_ErrorResponse err = zmk_device_info_ErrorResponse_init_zero;
-        snprintf(err.message, sizeof(err.message), "Failed to process request");
-        resp->which_response_type = zmk_device_info_Response_error_tag;
-        resp->response_type.error = err;
+        encode_response->funcs.encode = encode_device_info_response;
+        encode_response->arg = (void *)(uintptr_t)DEVICE_INFO_ENCODE_PROCESS_ERROR;
     }
     return true;
 }
